@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="My Shifts">
+<meta name="theme-color" content="#0f6e6e">
+<title>My Shifts</title>
+<!--
+  Shifts for staff (27 Nov 2026): the team's side of Secretary's Shifts tab. Free, no account, no server.
+  The schedule arrives inside the link the manager sends (after the #, which never leaves the phone), locked with the team
+  code (AES-GCM, key from PBKDF2). This page itself holds no one's data: anyone can host it; only people with the code can read a schedule.
+  Staff see their shifts, ask for days off (by email or text, with a small code the manager's Shifts tab reads), and see
+  whether a request was approved once the manager posts again.
+-->
+<style>
+:root{--bg:#f5f3ef;--card:#fff;--ink:#1e2a2f;--dim:#69757b;--line:#e3dfd8;--acc:#0f6e6e;--acc2:#e1f2f0;--gold:#b88a12;--gold2:#fbf1d4;--bad:#c22f2f;--bad2:#fbe5e5;--ok:#2f7d4a;--ok2:#e3f3e8;
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+@media (prefers-color-scheme:dark){:root{--bg:#161b1d;--card:#20272a;--ink:#e6ecee;--dim:#97a3a8;--line:#323b3f;--acc:#4fc1b6;--acc2:#16302e;--gold:#e6c25a;--gold2:#3a3014;--bad:#f07a7a;--bad2:#3b1d1d;--ok:#79d39a;--ok2:#18301f}}
+*{box-sizing:border-box}html,body{margin:0}body{background:var(--bg);color:var(--ink);font-size:16px;padding-bottom:40px}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer;border:1px solid var(--line);background:var(--card);border-radius:12px;padding:10px 14px}
+button.p{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
+input,select,textarea{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:9px 10px;width:100%}
+header{background:var(--acc);color:#fff;padding:calc(env(safe-area-inset-top,0px) + 14px) 16px 14px}
+header h1{margin:0;font-size:20px}header p{margin:2px 0 0;opacity:.85;font-size:13.5px}
+main{max-width:560px;margin:0 auto;padding:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:12px}
+h2{font-size:16px;margin:0 0 10px}
+.day{display:flex;gap:12px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line)}.day:last-child{border:0}
+.day .d{width:64px;font-weight:700}.day .t{flex:1}.dim{color:var(--dim);font-size:13.5px}
+.pill{display:inline-block;font-size:12.5px;padding:2px 9px;border-radius:99px;background:var(--acc2);color:var(--acc)}
+.pill.ok{background:var(--ok2);color:var(--ok)}.pill.no{background:var(--bad2);color:var(--bad)}.pill.gd{background:var(--gold2);color:var(--gold)}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.seg{display:flex;background:var(--line);border-radius:12px;padding:3px;gap:3px}.seg button{flex:1;border:0;background:none;padding:8px}.seg button.on{background:var(--card);font-weight:600}
+table{width:100%;border-collapse:collapse;font-size:14px}td{padding:6px 4px;border-bottom:1px solid var(--line);vertical-align:top}
+</style>
+</head>
+<body>
+<header><h1 id="biz">My Shifts</h1><p id="sub">Your schedule, from your manager</p></header>
+<main id="main"></main>
+<script>
+"use strict";
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+const DOW = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"], MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const dn = d => { const [y, m, dd] = d.split("-").map(Number); return Math.round(Date.UTC(y, m - 1, dd) / 864e5); };
+const ds = n => new Date(n * 864e5).toISOString().slice(0, 10);
+const nice = d => { const x = new Date(dn(d) * 864e5); return DOW[x.getUTCDay()] + " " + MON[x.getUTCMonth()] + " " + x.getUTCDate(); };
+const today = () => { const t = new Date(); return ds(Math.round(Date.UTC(t.getFullYear(), t.getMonth(), t.getDate()) / 864e5)); };
+const fmtT = s => { let [h, m] = s.split(":").map(Number); const ap = h < 12 ? "am" : "pm"; h = h % 12 || 12; return h + (m ? ":" + String(m).padStart(2, "0") : "") + ap; };
+const get = k => { try { return localStorage.getItem("myshifts." + k); } catch { return null; } };
+const put = (k, v) => { try { v == null ? localStorage.removeItem("myshifts." + k) : localStorage.setItem("myshifts." + k, v); } catch {} };
+
+// ---- unlock: base64url(salt16 | iv12 | AES-GCM(deflate(JSON)))
+const b64d = s => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
+async function unlock(blob, code) {
+  const raw = b64d(blob), salt = raw.slice(0, 16), iv = raw.slice(16, 28), ct = raw.slice(28);
+  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(code.trim().toLowerCase()), "PBKDF2", false, ["deriveKey"]);
+  const key = await crypto.subtle.deriveKey({name: "PBKDF2", salt, iterations: 150000, hash: "SHA-256"}, base, {name: "AES-GCM", length: 256}, false, ["decrypt"]);
+  const z = await crypto.subtle.decrypt({name: "AES-GCM", iv}, key, ct);
+  const txt = await new Response(new Blob([z]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).text();
+  return JSON.parse(txt);
+}
+
+let D = null, tab = "mine";
+async function boot() {
+  const h = location.hash.match(/^#s1\.([A-Za-z0-9_-]+)$/);
+  if (h) { put("blob", h[1]); history.replaceState(null, "", location.pathname + location.search); }
+  const blob = get("blob");
+  if (!blob) return $("#main").innerHTML = `<div class="card"><h2>Welcome 👋</h2><p>Open the link your manager texted or emailed you. Your schedule comes inside it.</p>
+    <p class="dim">Tip: once it's open, tap <b>Share</b> › <b>Add to Home Screen</b> (iPhone) or <b>⋮</b> › <b>Add to Home screen</b> (Android). Then it opens like an app, even with no signal.</p></div>`;
+  const code = get("code");
+  if (code) { try { D = await unlock(blob, code); } catch { put("code", null); } }
+  if (!D) return askCode(blob);
+  draw();
+}
+function askCode(blob, bad) {
+  $("#main").innerHTML = `<div class="card"><h2>🔒 Team code</h2><p>Your schedule is locked so only your team can read it. Ask your manager for the team code.</p>
+    <input id="code" placeholder="team code" autocomplete="off" autocapitalize="none"><p class="row" style="margin-top:10px"><label class="dim"><input type="checkbox" id="rem" checked style="width:auto"> remember it on this phone</label></p>
+    ${bad ? '<p style="color:var(--bad)">That code didn\'t open it. Check it with your manager.</p>' : ""}<button class="p" id="go" style="width:100%">Open my schedule</button></div>`;
+  $("#go").onclick = async () => { const c = $("#code").value; if (!c.trim()) return; try { D = await unlock(blob, c); if ($("#rem").checked) put("code", c); draw(); } catch { askCode(blob, true); } };
+  $("#code").onkeydown = e => { if (e.key === "Enter") $("#go").click(); };
+}
+const meId = () => get("me");
+function draw() {
+  $("#biz").textContent = D.b || "My Shifts";
+  $("#sub").textContent = "Posted " + nice(D.at) + (D.weeks.length ? " · weeks of " + D.weeks.map(w => nice(w).slice(4)).join(", ") : "");
+  if (!meId() || !D.people.some(p => p.i === meId())) {
+    $("#main").innerHTML = `<div class="card"><h2>Who are you?</h2><p class="dim">Pick your name once; this phone remembers it.</p>${D.people.map(p => `<button style="width:100%;margin:4px 0;text-align:left" data-me="${p.i}">${esc(p.n)}</button>`).join("")}</div>`;
+    document.querySelectorAll("[data-me]").forEach(b => b.onclick = () => { put("me", b.dataset.me); draw(); });
+    return;
+  }
+  const me = D.people.find(p => p.i === meId()), role = i => D.roles[i] || "", mine = D.sh.filter(s => s[4] === me.i);
+  const hours = mine.reduce((t, s) => { let a = tmin(s[2]), b = tmin(s[3]); if (b <= a) b += 1440; return t + (b - a) / 60; }, 0);
+  $("#main").innerHTML = `
+    <div class="seg"><button class="${tab === "mine" ? "on" : ""}" data-t="mine">My shifts</button>${D.all ? `<button class="${tab === "team" ? "on" : ""}" data-t="team">Whole team</button>` : ""}<button class="${tab === "off" ? "on" : ""}" data-t="off">Time off</button></div><div style="height:12px"></div>
+    ${tab === "mine" ? `<div class="card"><h2>Hi ${esc(me.n.split(" ")[0])}! <span class="dim" style="font-weight:400">${Math.round(hours * 10) / 10} h</span></h2>
+      ${mine.length ? mine.sort((a, b) => (a[0] + a[2]).localeCompare(b[0] + b[2])).map(s => `<div class="day"><div class="d">${nice(s[0]).slice(0, 3)}<br><span class="dim">${nice(s[0]).slice(4)}</span></div><div class="t"><b>${fmtT(s[2])} – ${fmtT(s[3])}</b><br><span class="dim">${esc(role(s[1]))}${s[5] ? " · " + esc(s[5]) : ""}</span></div>${s[0] === today() ? '<span class="pill gd">today</span>' : ""}</div>`).join("") : '<p class="dim">No shifts for you in these weeks.</p>'}</div>` : ""}
+    ${tab === "team" ? `<div class="card"><h2>Whole team</h2><table>${[...new Set(D.sh.map(s => s[0]))].sort().map(d => `<tr><td style="width:74px"><b>${nice(d).slice(0, 3)}</b><br><span class="dim">${nice(d).slice(4)}</span></td><td>${D.sh.filter(s => s[0] === d).sort((a, b) => a[2].localeCompare(b[2])).map(s => `${s[4] === me.i ? "<b>" : ""}${esc(D.people.find(p => p.i === s[4])?.n || "open")}${s[4] === me.i ? "</b>" : ""} <span class="dim">${fmtT(s[2])}–${fmtT(s[3])} ${esc(role(s[1]))}</span>`).join("<br>")}</td></tr>`).join("")}</table></div>` : ""}
+    ${tab === "off" ? offPage(me) : ""}
+    <p class="dim" style="text-align:center">A new link from your manager means a new schedule. <button id="forget" style="padding:4px 10px">Not ${esc(me.n.split(" ")[0])}?</button></p>`;
+  document.querySelectorAll("[data-t]").forEach(b => b.onclick = () => { tab = b.dataset.t; draw(); });
+  $("#forget").onclick = () => { put("me", null); draw(); };
+  if (tab === "off") wireOff(me);
+}
+const tmin = s => { const [h, m] = s.split(":").map(Number); return h * 60 + (m || 0); };
+function offPage(me) {
+  const mineOff = (D.to || []).filter(o => o.p === me.i);
+  return `<div class="card"><h2>Ask for time off</h2>
+    <div class="row"><div style="flex:1">From<input type="date" id="f" value="${today()}"></div><div style="flex:1">To<input type="date" id="t" value="${today()}"></div></div>
+    <div style="margin-top:8px">What for<select id="k"><option>vacation</option><option>personal day</option><option>sick</option><option>family</option><option>school</option><option>other job</option></select></div>
+    <div style="margin-top:8px">Note (optional)<input id="n" placeholder="Cousin's wedding on Maui"></div>
+    <p id="err" style="color:var(--bad);display:none"></p>
+    <div class="row" style="margin-top:12px">${D.mgr?.email ? '<button class="p" id="em">✉️ Email it</button>' : ""}${D.mgr?.phone ? '<button class="p" id="tx">💬 Text it</button>' : ""}<button id="cp">Copy</button></div>
+    <p class="dim">It opens your email or messages with the request written out. Nothing is sent until you press send.</p></div>
+    <div class="card"><h2>Your requests</h2>${mineOff.length ? mineOff.map(o => `<div class="day"><div class="t">${nice(o.f)}${o.t !== o.f ? " – " + nice(o.t) : ""}<br><span class="dim">${esc(o.k || "")}</span></div><span class="pill ${o.s === "ok" ? "ok" : o.s === "no" ? "no" : ""}">${o.s === "ok" ? "approved" : o.s === "no" ? "declined" : "waiting"}</span></div>`).join("") : '<p class="dim">None yet. Answers show here after your manager posts the next schedule.</p>'}</div>`;
+}
+function wireOff(me) {
+  const msg = () => { const f = $("#f").value, t = $("#t").value, k = $("#k").value, n = $("#n").value.trim();
+    if (!f || !t) return null; if (t < f) { $("#err").textContent = "The last day is before the first day."; $("#err").style.display = "block"; return null; }
+    $("#err").style.display = "none";
+    return `Hi! Could I have ${f === t ? nice(f) : nice(f) + " to " + nice(t)} off (${k})?${n ? " " + n : ""}\n\nThanks, ${me.n}\n\n#SHIFTS-REQ id=${me.i};name=${me.n.replace(/[;=]/g, " ")};from=${f};to=${t};kind=${k}`; };
+  const em = $("#em"), tx = $("#tx");
+  if (em) em.onclick = () => { const m = msg(); if (m) location.href = `mailto:${encodeURIComponent(D.mgr.email)}?subject=${encodeURIComponent("Time off request: " + me.n)}&body=${encodeURIComponent(m)}`; };
+  if (tx) tx.onclick = () => { const m = msg(); if (m) location.href = `sms:${encodeURIComponent(D.mgr.phone)}?&body=${encodeURIComponent(m)}`; };
+  $("#cp").onclick = () => { const m = msg(); if (m) { navigator.clipboard?.writeText(m); $("#cp").textContent = "Copied ✓"; } };
+}
+boot();
+addEventListener("hashchange", () => { D = null; boot(); });
+</script>
+</body>
+</html>
